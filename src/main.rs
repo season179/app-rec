@@ -246,6 +246,7 @@ impl Controller {
             button.setTarget(Some(self));
             button.setAction(Some(sel!(openMenu:)));
         }
+        button.sendActionOn(NSEventMask::LeftMouseDown);
         self.refresh();
     }
 
