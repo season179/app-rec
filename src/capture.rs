@@ -59,11 +59,10 @@ impl Geometry {
         })
     }
 
-    fn pixel_size(self) -> (usize, usize) {
-        let scale = f64::from(self.scale);
+    fn output_size(self) -> (usize, usize) {
         (
-            (self.size.width * scale).round() as usize,
-            (self.size.height * scale).round() as usize,
+            self.size.width.round() as usize,
+            self.size.height.round() as usize,
         )
     }
 }
@@ -137,6 +136,7 @@ struct Setup {
     _content: Retained<SCShareableContent>,
     window_geometry: Option<WindowGeometry>,
     filter_geometry: Geometry,
+    output_size: (usize, usize),
 }
 
 unsafe impl Send for Setup {}
@@ -156,7 +156,7 @@ impl Setup {
         };
         let filter_geometry =
             Geometry::for_filter(&filter).ok_or("The selected window has an empty capture size")?;
-        let (width, height) = filter_geometry.pixel_size();
+        let (width, height) = filter_geometry.output_size();
         if width == 0 || height == 0 {
             return Err("The selected window has an empty capture size".into());
         }
@@ -191,6 +191,7 @@ impl Setup {
             _content: content.retain(),
             window_geometry,
             filter_geometry,
+            output_size: (width, height),
         })
     }
 
@@ -247,13 +248,20 @@ struct Sample(CFRetained<CMSampleBuffer>);
 unsafe impl Send for Sample {}
 
 impl Sample {
-    fn encode(self) -> Reply<Encoded> {
+    fn encode(self, output_size: (usize, usize)) -> Reply<Encoded> {
         let buffer = unsafe { self.0.image_buffer() }.ok_or("No capture pixel buffer")?;
         if CFGetTypeID(Some(&buffer)) != CVPixelBufferGetTypeID()
             || CVPixelBufferGetPixelFormatType(&buffer) != kCVPixelFormatType_32BGRA
             || CVPixelBufferIsPlanar(&buffer)
         {
             return Err("The capture pixel buffer is not packed BGRA".into());
+        }
+        let (width, height) = (
+            CVPixelBufferGetWidth(&buffer),
+            CVPixelBufferGetHeight(&buffer),
+        );
+        if (width, height) != output_size {
+            return Err("The capture pixel buffer does not match the configured size".into());
         }
         let flags = CVPixelBufferLockFlags::ReadOnly;
         if unsafe { CVPixelBufferLockBaseAddress(&buffer, flags) } != kCVReturnSuccess {
@@ -264,8 +272,8 @@ impl Sample {
             .and_then(|base| unsafe {
                 Picture::import_bgrx(
                     base,
-                    CVPixelBufferGetWidth(&buffer),
-                    CVPixelBufferGetHeight(&buffer),
+                    width,
+                    height,
                     CVPixelBufferGetBytesPerRow(&buffer),
                     CVPixelBufferGetDataSize(&buffer),
                 )
@@ -393,7 +401,7 @@ fn run(target: Target, cancelled: Receiver<()>, save: impl Fn(String, &[u8])) {
                 "ScreenCaptureKit screenshot timed out",
                 |reply| setup.capture(reply),
             )?;
-            Some(sample.and_then(Sample::encode))
+            Some(sample.and_then(|sample| sample.encode(setup.output_size)))
         });
         match shot {
             Some(Ok(bytes)) => {
