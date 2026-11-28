@@ -9,10 +9,9 @@ use objc2_core_foundation::{
     CFArray, CFDictionary, CFGetTypeID, CFNumber, CFRetained, CFString, CFType, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetDisplaysWithRect,
-    CGRectIntersection, CGRectIsEmpty, CGRectMakeWithDictionaryRepresentation,
-    CGWindowListCreateDescriptionFromArray, kCGColorSpaceSRGB, kCGWindowBounds, kCGWindowNumber,
-    kCGWindowOwnerPID,
+    CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetDisplaysWithRect, CGRectIsEmpty,
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCreateDescriptionFromArray,
+    kCGColorSpaceSRGB, kCGWindowBounds, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{
@@ -28,12 +27,13 @@ use objc2_screen_capture_kit::{
 };
 use std::{
     ptr::{self, NonNull},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 const PERIOD: Duration = Duration::from_millis(800);
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 type Reply<T> = Result<T, String>;
 
 #[derive(Clone)]
@@ -46,20 +46,13 @@ pub struct Target {
 #[derive(Clone, Copy, PartialEq)]
 struct Geometry {
     size: CGSize,
-    scale: f64,
+    scale: f32,
 }
 
 impl Geometry {
-    fn for_window_frame(rect: CGRect) -> Option<Self> {
-        Some(Self {
-            size: rect.size,
-            scale: display_scale(rect)?,
-        })
-    }
-
     fn for_filter(filter: &SCContentFilter) -> Option<Self> {
         let rect = unsafe { filter.contentRect() };
-        let scale = f64::from(unsafe { filter.pointPixelScale() });
+        let scale = unsafe { filter.pointPixelScale() };
         (!CGRectIsEmpty(rect) && scale.is_finite() && scale > 0.0).then_some(Self {
             size: rect.size,
             scale,
@@ -67,11 +60,18 @@ impl Geometry {
     }
 
     fn pixel_size(self) -> (usize, usize) {
+        let scale = f64::from(self.scale);
         (
-            (self.size.width * self.scale).round() as usize,
-            (self.size.height * self.scale).round() as usize,
+            (self.size.width * scale).round() as usize,
+            (self.size.height * scale).round() as usize,
         )
     }
+}
+
+#[derive(PartialEq)]
+struct WindowGeometry {
+    geometry: Geometry,
+    spans_displays: bool,
 }
 
 fn window_ids(id: u32) -> Option<CFRetained<CFArray>> {
@@ -79,7 +79,7 @@ fn window_ids(id: u32) -> Option<CFRetained<CFArray>> {
     unsafe { CFArray::new(None, &mut value, 1, ptr::null()) }
 }
 
-fn window_geometry(target: &Target, ids: &CFArray) -> Option<Geometry> {
+fn window_geometry(target: &Target, ids: &CFArray) -> Option<WindowGeometry> {
     let info = unsafe { CGWindowListCreateDescriptionFromArray(Some(ids))? };
     let entries = unsafe { info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
     let entry = entries.get(0)?;
@@ -97,11 +97,18 @@ fn window_geometry(target: &Target, ids: &CFArray) -> Option<Geometry> {
     if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut rect) } {
         return None;
     }
-    Geometry::for_window_frame(rect)
+    let (display, spans_displays) = intersecting_displays(rect)?;
+    Some(WindowGeometry {
+        geometry: Geometry {
+            size: rect.size,
+            scale: display_scale(display)?,
+        },
+        spans_displays,
+    })
 }
 
-fn display_scale(rect: CGRect) -> Option<f64> {
-    let mut displays = [0; 16];
+fn intersecting_displays(rect: CGRect) -> Option<(u32, bool)> {
+    let mut displays = [0; 2];
     let mut count = 0;
     if unsafe {
         CGGetDisplaysWithRect(
@@ -114,24 +121,21 @@ fn display_scale(rect: CGRect) -> Option<f64> {
     {
         return None;
     }
-    let display = displays.into_iter().take(count as usize).max_by(|&a, &b| {
-        let area = |id| {
-            let size = CGRectIntersection(rect, CGDisplayBounds(id)).size;
-            size.width * size.height
-        };
-        area(a).total_cmp(&area(b))
-    })?;
+    (count > 0).then_some((displays[0], count > 1))
+}
+
+fn display_scale(display: u32) -> Option<f32> {
     let mode = CGDisplayCopyDisplayMode(display)?;
     let width = CGDisplayMode::width(Some(&mode));
     let pixels = CGDisplayMode::pixel_width(Some(&mode));
-    (width > 0 && pixels > 0).then(|| pixels as f64 / width as f64)
+    (width > 0 && pixels > 0).then(|| (pixels as f64 / width as f64) as f32)
 }
 
 struct Setup {
     filter: Retained<SCContentFilter>,
     config: Retained<SCStreamConfiguration>,
     _content: Retained<SCShareableContent>,
-    window_geometry: Option<Geometry>,
+    window_geometry: Option<WindowGeometry>,
     filter_geometry: Geometry,
 }
 
@@ -172,27 +176,37 @@ impl Setup {
                 config.setIncludeChildWindows(false);
             }
         }
+        let frame = unsafe { window.frame() };
+        let window_geometry =
+            intersecting_displays(frame).map(|(_, spans_displays)| WindowGeometry {
+                geometry: Geometry {
+                    size: frame.size,
+                    scale: filter_geometry.scale,
+                },
+                spans_displays,
+            });
         Ok(Self {
             filter,
             config,
             _content: content.retain(),
-            window_geometry: Geometry::for_window_frame(unsafe { window.frame() }),
+            window_geometry,
             filter_geometry,
         })
     }
 
-    fn matches_window(&self, geometry: Option<Geometry>) -> bool {
+    fn matches_window(&self, geometry: Option<WindowGeometry>) -> bool {
         geometry.is_some() && self.window_geometry == geometry
     }
 
-    fn prepare(target: &Target, send: Sender<Event>) {
+    fn prepare(target: &Target, reply: Completion<Self>) {
         let (id, pid) = (target.window, target.pid);
         let ready = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
-                let result = unsafe { content.as_ref() }
-                    .ok_or_else(|| capture_error(error))
-                    .and_then(|content| Self::build(content, id, pid));
-                let _ = send.send(Event::Prepared(result));
+                reply.send(|| {
+                    unsafe { content.as_ref() }
+                        .ok_or_else(|| capture_error(error))
+                        .and_then(|content| Self::build(content, id, pid))
+                });
             },
         );
         unsafe {
@@ -200,15 +214,16 @@ impl Setup {
         }
     }
 
-    fn capture(&self, send: Sender<Event>) -> Reply<()> {
+    fn capture(&self, reply: Completion<Sample>) -> Reply<()> {
         if Some(self.filter_geometry) != Geometry::for_filter(&self.filter) {
             return Err("The capture filter size or scale changed".into());
         }
         let ready = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
-            let result = NonNull::new(sample)
-                .map(|sample| Sample(unsafe { CFRetained::retain(sample) }))
-                .ok_or_else(|| capture_error(error));
-            let _ = send.send(Event::Captured(result));
+            reply.send(|| {
+                NonNull::new(sample)
+                    .map(|sample| Sample(unsafe { CFRetained::retain(sample) }))
+                    .ok_or_else(|| capture_error(error))
+            });
         });
         unsafe {
             SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
@@ -265,15 +280,26 @@ impl Sample {
     }
 }
 
-enum Event {
-    Prepared(Reply<Setup>),
-    Captured(Reply<Sample>),
-    Stop,
+struct Completion<T> {
+    reply: SyncSender<Reply<T>>,
+    deadline: Instant,
+}
+
+impl<T> Completion<T> {
+    fn send(&self, result: impl FnOnce() -> Reply<T>) {
+        if Instant::now() >= self.deadline {
+            return;
+        }
+        let result = result();
+        if Instant::now() < self.deadline {
+            let _ = self.reply.try_send(result);
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Worker {
-    stop: Option<Sender<Event>>,
+    stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -287,21 +313,21 @@ impl Worker {
             return;
         }
         let previous = self.thread.take();
-        let (send, events) = mpsc::channel();
-        self.stop = Some(send.clone());
+        let (stop, cancelled) = mpsc::channel();
+        self.stop = Some(stop);
         self.thread = Some(thread::spawn(move || {
             if let Some(previous) = previous {
                 let _ = previous.join();
             }
-            if matches!(events.try_recv(), Err(TryRecvError::Empty)) {
-                run(target, send, events, save);
+            if matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
+                run(target, cancelled, save);
             }
         }));
     }
 
     pub fn pause(&mut self) {
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(Event::Stop);
+            let _ = stop.send(());
         }
     }
 }
@@ -312,21 +338,34 @@ impl Drop for Worker {
     }
 }
 
-fn pending_reply(events: &Receiver<Event>) -> Option<Event> {
-    let reply = events.recv().ok()?;
-    if matches!(reply, Event::Stop) {
-        let _ = events.recv();
+fn pending_reply<T>(
+    cancelled: &Receiver<()>,
+    timeout_error: &str,
+    submit: impl FnOnce(Completion<T>) -> Reply<()>,
+) -> Option<Reply<T>> {
+    if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
         return None;
     }
-    matches!(events.try_recv(), Err(TryRecvError::Empty)).then_some(reply)
+    let (reply, receive) = mpsc::sync_channel(1);
+    let deadline = Instant::now() + CALLBACK_TIMEOUT;
+    let result = submit(Completion { reply, deadline }).and_then(|()| {
+        match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) if Instant::now() < deadline => result,
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("ScreenCaptureKit discarded the callback".into())
+            }
+            _ => Err(timeout_error.into()),
+        }
+    });
+    matches!(cancelled.try_recv(), Err(TryRecvError::Empty)).then_some(result)
 }
 
-fn run(target: Target, send: Sender<Event>, events: Receiver<Event>, save: impl Fn(String, &[u8])) {
+fn run(target: Target, cancelled: Receiver<()>, save: impl Fn(String, &[u8])) {
     let mut tick = Instant::now();
     let mut last_error = None;
     let mut cache: Option<Setup> = None;
     let ids = window_ids(target.window);
-    while matches!(events.try_recv(), Err(TryRecvError::Empty)) {
+    while matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
         let name = Local::now().format("%H-%M-%S%.3f.webp").to_string();
         let shot = autoreleasepool(|_| {
             let geometry = ids.as_deref().and_then(|ids| window_geometry(&target, ids));
@@ -335,23 +374,26 @@ fn run(target: Target, send: Sender<Event>, events: Receiver<Event>, save: impl 
                 .is_none_or(|setup| !setup.matches_window(geometry))
             {
                 cache = None;
-                Setup::prepare(&target, send.clone());
-                match pending_reply(&events)? {
-                    Event::Prepared(Ok(setup)) => cache = Some(setup),
-                    Event::Prepared(Err(error)) => return Some(Err(error)),
-                    _ => return None,
+                let prepared = pending_reply(
+                    &cancelled,
+                    "ScreenCaptureKit window listing timed out",
+                    |reply| {
+                        Setup::prepare(&target, reply);
+                        Ok(())
+                    },
+                )?;
+                match prepared {
+                    Ok(setup) => cache = Some(setup),
+                    Err(error) => return Some(Err(error)),
                 }
             }
-            if !matches!(events.try_recv(), Err(TryRecvError::Empty)) {
-                return None;
-            }
-            if let Err(error) = cache.as_ref()?.capture(send.clone()) {
-                return Some(Err(error));
-            }
-            match pending_reply(&events)? {
-                Event::Captured(sample) => Some(sample.and_then(Sample::encode)),
-                _ => None,
-            }
+            let setup = cache.as_ref()?;
+            let sample = pending_reply(
+                &cancelled,
+                "ScreenCaptureKit screenshot timed out",
+                |reply| setup.capture(reply),
+            )?;
+            Some(sample.and_then(Sample::encode))
         });
         match shot {
             Some(Ok(bytes)) => {
@@ -372,7 +414,7 @@ fn run(target: Target, send: Sender<Event>, events: Receiver<Event>, save: impl 
             tick += PERIOD;
         }
         if !matches!(
-            events.recv_timeout(tick.saturating_duration_since(Instant::now())),
+            cancelled.recv_timeout(tick.saturating_duration_since(Instant::now())),
             Err(RecvTimeoutError::Timeout)
         ) {
             break;
