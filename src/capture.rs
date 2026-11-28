@@ -61,8 +61,8 @@ impl Geometry {
 
     fn output_size(self) -> (usize, usize) {
         (
-            self.size.width.round() as usize,
-            self.size.height.round() as usize,
+            self.size.width.ceil() as usize,
+            self.size.height.ceil() as usize,
         )
     }
 }
