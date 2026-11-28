@@ -1,23 +1,39 @@
+use crate::encode::{Encoded, Picture};
 use block2::RcBlock;
 use chrono::Local;
-use objc2::{AnyThread, available, rc::autoreleasepool};
-use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2::{
+    AnyThread, Message, available,
+    rc::{Retained, autoreleasepool},
+};
+use objc2_core_foundation::{
+    CFArray, CFDictionary, CFGetTypeID, CFNumber, CFRetained, CFString, CFType, CGRect, CGSize,
+};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
-    CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetDisplaysWithRect,
+    CGRectIntersection, CGRectMakeWithDictionaryRepresentation,
+    CGWindowListCreateDescriptionFromArray, kCGColorSpaceSRGB, kCGWindowBounds, kCGWindowNumber,
+    kCGWindowOwnerPID,
+};
+use objc2_core_media::CMSampleBuffer;
+use objc2_core_video::{
+    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetDataSize,
+    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetTypeID,
+    CVPixelBufferGetWidth, CVPixelBufferIsPlanar, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+    kCVReturnSuccess,
 };
 use objc2_foundation::NSError;
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 use std::{
-    error::Error,
-    ptr::NonNull,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+    ptr::{self, NonNull},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     time::{Duration, Instant},
 };
 
 const PERIOD: Duration = Duration::from_millis(800);
+type Reply<T> = Result<T, String>;
 
 #[derive(Clone)]
 pub struct Target {
@@ -26,130 +42,273 @@ pub struct Target {
     pub name: String,
 }
 
-fn capture_error(error: Option<&NSError>) -> String {
-    error
-        .map(|e| e.localizedDescription().to_string())
-        .unwrap_or_else(|| "ScreenCaptureKit returned no content".into())
+#[derive(Clone, Copy, PartialEq)]
+struct Geometry {
+    size: CGSize,
+    scale: f64,
 }
 
-fn snapshot(target: &Target) -> Result<Vec<u8>, Box<dyn Error>> {
-    let (sender, receiver) = mpsc::channel();
-    let (id, pid) = (target.window, target.pid);
-    let content_ready = RcBlock::new(
-        move |content: *mut SCShareableContent, error: *mut NSError| unsafe {
-            let Some(content) = content.as_ref() else {
-                let _ = sender.send(Err(capture_error(error.as_ref())));
-                return;
-            };
-            let Some(window) = content.windows().iter().find(|w| {
+fn window_ids(id: u32) -> Option<CFRetained<CFArray>> {
+    let mut value = ptr::without_provenance(id as usize);
+    unsafe { CFArray::new(None, &mut value, 1, ptr::null()) }
+}
+
+fn window_geometry(target: &Target, ids: &CFArray) -> Option<Geometry> {
+    let info = unsafe { CGWindowListCreateDescriptionFromArray(Some(ids))? };
+    let entries = unsafe { info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
+    let entry = entries.get(0)?;
+    let number = |key: &CFString| entry.get(key)?.downcast::<CFNumber>().ok();
+    if number(unsafe { kCGWindowNumber })?.as_i64()? != i64::from(target.window)
+        || number(unsafe { kCGWindowOwnerPID })?.as_i32()? != target.pid
+    {
+        return None;
+    }
+    let bounds = entry
+        .get(unsafe { kCGWindowBounds })?
+        .downcast::<CFDictionary>()
+        .ok()?;
+    let mut rect = CGRect::ZERO;
+    if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut rect) } {
+        return None;
+    }
+    Some(Geometry {
+        size: rect.size,
+        scale: display_scale(rect)?,
+    })
+}
+
+fn display_scale(rect: CGRect) -> Option<f64> {
+    let mut displays = [0; 16];
+    let mut count = 0;
+    if unsafe {
+        CGGetDisplaysWithRect(
+            rect,
+            displays.len() as u32,
+            displays.as_mut_ptr(),
+            &mut count,
+        )
+    } != CGError::Success
+    {
+        return None;
+    }
+    let display = displays.into_iter().take(count as usize).max_by(|&a, &b| {
+        let area = |id| {
+            let size = CGRectIntersection(rect, CGDisplayBounds(id)).size;
+            size.width * size.height
+        };
+        area(a).total_cmp(&area(b))
+    })?;
+    let mode = CGDisplayCopyDisplayMode(display)?;
+    let width = CGDisplayMode::width(Some(&mode));
+    let pixels = CGDisplayMode::pixel_width(Some(&mode));
+    (width > 0 && pixels > 0).then(|| pixels as f64 / width as f64)
+}
+
+struct Setup {
+    filter: Retained<SCContentFilter>,
+    config: Retained<SCStreamConfiguration>,
+    _content: Retained<SCShareableContent>,
+    geometry: Option<Geometry>,
+}
+
+unsafe impl Send for Setup {}
+
+impl Setup {
+    fn build(
+        content: &SCShareableContent,
+        id: u32,
+        pid: i32,
+        geometry: Option<Geometry>,
+    ) -> Reply<Self> {
+        let window = unsafe { content.windows() }
+            .iter()
+            .find(|w| unsafe {
                 w.windowID() == id
                     && w.owningApplication()
                         .is_some_and(|app| app.processID() == pid)
-            }) else {
-                let _ = sender.send(Err("The selected window is unavailable".into()));
-                return;
-            };
-            let filter = SCContentFilter::initWithDesktopIndependentWindow(
-                SCContentFilter::alloc(),
-                &window,
-            );
-            let size = filter.contentRect().size;
-            let scale = f64::from(filter.pointPixelScale());
-            let config = SCStreamConfiguration::new();
-            config.setWidth((size.width * scale).round() as usize);
-            config.setHeight((size.height * scale).round() as usize);
+            })
+            .ok_or("The selected window is unavailable")?;
+        let filter = unsafe {
+            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+        };
+        let size = unsafe { filter.contentRect() }.size;
+        let scale = f64::from(unsafe { filter.pointPixelScale() });
+        let width = (size.width * scale).round() as usize;
+        let height = (size.height * scale).round() as usize;
+        if width == 0 || height == 0 {
+            return Err("The selected window has an empty capture size".into());
+        }
+        let config = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            config.setWidth(width);
+            config.setHeight(height);
+            config.setPixelFormat(kCVPixelFormatType_32BGRA);
+            config.setShouldBeOpaque(true);
+            config.setColorSpaceName(kCGColorSpaceSRGB);
             config.setShowsCursor(false);
             config.setIgnoreShadowsSingleWindow(true);
             if available!(macos = 14.2) {
                 config.setIncludeChildWindows(false);
             }
-            let sender = sender.clone();
-            let image_ready = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
-                let result = NonNull::new(image)
-                    .map(|image| CFRetained::retain(image))
-                    .ok_or_else(|| capture_error(error.as_ref()));
-                let _ = sender.send(result);
-            });
-            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-                &filter,
-                &config,
-                Some(&image_ready),
-            );
-        },
-    );
-    unsafe {
-        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(true, false, &content_ready);
+        }
+        Ok(Self {
+            filter,
+            config,
+            _content: content.retain(),
+            geometry,
+        })
     }
-    let image = receiver.recv()??;
-    encode_webp(&image)
-}
 
-fn encode_webp(image: &CGImage) -> Result<Vec<u8>, Box<dyn Error>> {
-    let width = CGImage::width(Some(image));
-    let height = CGImage::height(Some(image));
-    if !(1..=16383).contains(&width) || !(1..=16383).contains(&height) {
-        return Err("Window dimensions exceed the WebP limits".into());
-    }
-    let space =
-        CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).ok_or("No sRGB color space")?;
-    let mut rgba = vec![0u8; width * height * 4];
-    let context = unsafe {
-        CGBitmapContextCreate(
-            rgba.as_mut_ptr().cast(),
-            width,
-            height,
-            8,
-            width * 4,
-            Some(&space),
-            CGImageByteOrderInfo::Order32Big.0 | CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }
-    .ok_or("Cannot allocate the bitmap context")?;
-    let rect = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
-    CGContext::draw_image(Some(&context), rect, Some(image));
-    drop(context);
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let alpha = u32::from(pixel[3]);
-        if (1..255).contains(&alpha) {
-            for c in &mut pixel[..3] {
-                *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
+    fn prepare(target: &Target, geometry: Option<Geometry>, send: Sender<Event>) {
+        let (id, pid) = (target.window, target.pid);
+        let ready = RcBlock::new(
+            move |content: *mut SCShareableContent, error: *mut NSError| {
+                let result = unsafe { content.as_ref() }
+                    .ok_or_else(|| capture_error(error))
+                    .and_then(|content| Self::build(content, id, pid, geometry));
+                let _ = send.send(Event::Prepared(result));
+            },
+        );
+        unsafe {
+            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(true, false, &ready);
         }
     }
-    let mut config = webp::WebPConfig::new().map_err(|_| "Cannot initialize WebP")?;
-    config.quality = 80.0;
-    config.method = 2;
-    let data = webp::Encoder::from_rgba(&rgba, width as u32, height as u32)
-        .encode_advanced(&config)
-        .map_err(|e| format!("WebP encoding failed: {e:?}"))?;
-    Ok(data.to_vec())
+
+    fn capture(&self, send: Sender<Event>) {
+        let ready = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
+            let result = NonNull::new(sample)
+                .map(|sample| Sample(unsafe { CFRetained::retain(sample) }))
+                .ok_or_else(|| capture_error(error));
+            let _ = send.send(Event::Captured(result));
+        });
+        unsafe {
+            SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
+                &self.filter,
+                &self.config,
+                Some(&ready),
+            );
+        }
+    }
 }
 
-pub fn run(target: Target, stop: Receiver<()>, save: impl Fn(String, Vec<u8>)) {
+fn capture_error(error: *mut NSError) -> String {
+    unsafe { error.as_ref() }
+        .map(|e| e.localizedDescription().to_string())
+        .unwrap_or_else(|| "ScreenCaptureKit returned no content".into())
+}
+
+struct Sample(CFRetained<CMSampleBuffer>);
+
+unsafe impl Send for Sample {}
+
+impl Sample {
+    fn encode(self) -> Reply<Encoded> {
+        let buffer = unsafe { self.0.image_buffer() }.ok_or("No capture pixel buffer")?;
+        if CFGetTypeID(Some(&buffer)) != CVPixelBufferGetTypeID()
+            || CVPixelBufferGetPixelFormatType(&buffer) != kCVPixelFormatType_32BGRA
+            || CVPixelBufferIsPlanar(&buffer)
+        {
+            return Err("The capture pixel buffer is not packed BGRA".into());
+        }
+        let flags = CVPixelBufferLockFlags::ReadOnly;
+        if unsafe { CVPixelBufferLockBaseAddress(&buffer, flags) } != kCVReturnSuccess {
+            return Err("Cannot lock the capture pixel buffer".into());
+        }
+        let picture = NonNull::new(CVPixelBufferGetBaseAddress(&buffer).cast())
+            .ok_or_else(|| "No capture pixel data".into())
+            .and_then(|base| unsafe {
+                Picture::import_bgrx(
+                    base,
+                    CVPixelBufferGetWidth(&buffer),
+                    CVPixelBufferGetHeight(&buffer),
+                    CVPixelBufferGetBytesPerRow(&buffer),
+                    CVPixelBufferGetDataSize(&buffer),
+                )
+            });
+        let status = unsafe { CVPixelBufferUnlockBaseAddress(&buffer, flags) };
+        drop(buffer);
+        drop(self);
+        if status != kCVReturnSuccess {
+            return Err("Cannot unlock the capture pixel buffer".into());
+        }
+        picture?.encode()
+    }
+}
+
+enum Event {
+    Prepared(Reply<Setup>),
+    Captured(Reply<Sample>),
+    Stop,
+}
+
+pub struct Running(Sender<Event>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.send(Event::Stop);
+    }
+}
+
+pub fn start(target: Target, save: impl Fn(String, &[u8]) + Send + 'static) -> Running {
+    let (send, events) = mpsc::channel();
+    let running = Running(send.clone());
+    std::thread::spawn(move || run(target, send, events, save));
+    running
+}
+
+fn run(target: Target, send: Sender<Event>, events: Receiver<Event>, save: impl Fn(String, &[u8])) {
     let mut tick = Instant::now();
     let mut last_error = None;
-    while matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
+    let mut cache: Option<Setup> = None;
+    let ids = window_ids(target.window);
+    while matches!(events.try_recv(), Err(TryRecvError::Empty)) {
         let name = Local::now().format("%H-%M-%S%.3f.webp").to_string();
-        match autoreleasepool(|_| snapshot(&target)) {
-            Ok(bytes) => {
-                last_error = None;
-                save(name, bytes);
+        let shot = autoreleasepool(|_| {
+            let geometry = ids.as_deref().and_then(|ids| window_geometry(&target, ids));
+            if geometry.is_none()
+                || cache
+                    .as_ref()
+                    .is_none_or(|setup| setup.geometry != geometry)
+            {
+                cache = None;
+                Setup::prepare(&target, geometry, send.clone());
+                match events.recv().ok()? {
+                    Event::Prepared(Ok(setup)) => cache = Some(setup),
+                    Event::Prepared(Err(error)) => return Some(Err(error)),
+                    _ => return None,
+                }
             }
-            Err(error) => {
-                let message = error.to_string();
+            if !matches!(events.try_recv(), Err(TryRecvError::Empty)) {
+                return None;
+            }
+            cache.as_ref()?.capture(send.clone());
+            match events.recv().ok()? {
+                Event::Captured(sample) => Some(sample.and_then(Sample::encode)),
+                _ => None,
+            }
+        });
+        match shot {
+            Some(Ok(bytes)) => {
+                last_error = None;
+                save(name, bytes.bytes());
+            }
+            Some(Err(message)) => {
+                cache = None;
                 if last_error.as_ref() != Some(&message) {
                     eprintln!("{message}");
                     last_error = Some(message);
                 }
             }
+            None => break,
         }
         tick += PERIOD;
         while tick <= Instant::now() {
             tick += PERIOD;
         }
-        if stop.recv_timeout(tick.saturating_duration_since(Instant::now()))
-            != Err(RecvTimeoutError::Timeout)
-        {
+        if !matches!(
+            events.recv_timeout(tick.saturating_duration_since(Instant::now())),
+            Err(RecvTimeoutError::Timeout)
+        ) {
             break;
         }
     }

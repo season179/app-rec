@@ -1,4 +1,5 @@
 mod capture;
+mod encode;
 mod picker;
 
 use capture::Target;
@@ -16,11 +17,7 @@ use std::{
     cell::{OnceCell, RefCell},
     fs, io,
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        mpsc::{Sender, channel},
-    },
-    thread,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Default)]
@@ -32,7 +29,7 @@ struct Progress {
 struct Session {
     folder: PathBuf,
     progress: Arc<Mutex<Progress>>,
-    cancel: Option<Sender<()>>,
+    running: Option<capture::Running>,
 }
 
 impl Session {
@@ -58,40 +55,36 @@ impl Session {
         Ok(Self {
             folder,
             progress: Arc::default(),
-            cancel: None,
+            running: None,
         })
     }
 
     fn start(&mut self, target: Target) {
-        if self.cancel.is_some() {
+        if self.running.is_some() {
             return;
         }
-        let (sender, receiver) = channel();
-        self.cancel = Some(sender);
         let progress = self.progress.clone();
         let generation = progress.lock().unwrap().generation;
         let folder = self.folder.clone();
-        thread::spawn(move || {
-            capture::run(target, receiver, |name, bytes| {
-                let path = folder.join(name);
-                let mut current = progress.lock().unwrap();
-                if current.generation != generation {
-                    return;
-                }
-                if let Err(error) = fs::write(&path, bytes) {
-                    eprintln!("Cannot save {}: {error}", path.display());
-                    return;
-                }
-                current.shots += 1;
-                drop(current);
-                DispatchQueue::main().exec_async(|| with_app(Controller::refresh));
-            })
-        });
+        self.running = Some(capture::start(target, move |name, bytes| {
+            let path = folder.join(name);
+            let mut current = progress.lock().unwrap();
+            if current.generation != generation {
+                return;
+            }
+            if let Err(error) = fs::write(&path, bytes) {
+                eprintln!("Cannot save {}: {error}", path.display());
+                return;
+            }
+            current.shots += 1;
+            drop(current);
+            DispatchQueue::main().exec_async(|| with_app(Controller::refresh));
+        }));
     }
 
     fn pause(&mut self) {
-        self.cancel.take();
         self.progress.lock().unwrap().generation += 1;
+        self.running.take();
     }
 }
 
@@ -266,7 +259,7 @@ impl Controller {
     fn refresh(&self) {
         let state = self.ivars().state.borrow();
         let menu = self.ivars().menu.get().unwrap();
-        let running = state.session.as_ref().is_some_and(|s| s.cancel.is_some());
+        let running = state.session.as_ref().is_some_and(|s| s.running.is_some());
         let title = match (&state.target, &state.session) {
             (Some(t), Some(s)) => Some(format!(
                 "{} {} · {} shots",
