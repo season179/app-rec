@@ -110,6 +110,7 @@ struct State {
 struct Menu {
     _item: Retained<NSStatusItem>,
     status: Retained<NSMenuItem>,
+    status_separator: Retained<NSMenuItem>,
     start: Retained<NSMenuItem>,
     pause: Retained<NSMenuItem>,
     stop: Retained<NSMenuItem>,
@@ -211,7 +212,8 @@ impl Controller {
         };
         let status = add("No window selected", None);
         status.setEnabled(false);
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let status_separator = NSMenuItem::separatorItem(mtm);
+        menu.addItem(&status_separator);
         add("Pick window…", Some(sel!(pick:)));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let start = add("Start", Some(sel!(start:)));
@@ -225,6 +227,7 @@ impl Controller {
             .set(Menu {
                 _item: item,
                 status,
+                status_separator,
                 start,
                 pause,
                 stop,
@@ -265,16 +268,20 @@ impl Controller {
         let menu = self.ivars().menu.get().unwrap();
         let running = state.session.as_ref().is_some_and(|s| s.cancel.is_some());
         let title = match (&state.target, &state.session) {
-            (Some(t), Some(s)) => format!(
+            (Some(t), Some(s)) => Some(format!(
                 "{} {} · {} shots",
                 if running { "Capturing" } else { "Paused" },
                 t.name,
                 s.progress.lock().unwrap().shots
-            ),
-            (Some(t), None) => format!("{}: ready", t.name),
-            _ => "No window selected".into(),
+            )),
+            (Some(_), None) => None,
+            _ => Some("No window selected".into()),
         };
-        menu.status.setTitle(&NSString::from_str(&title));
+        menu.status.setHidden(title.is_none());
+        menu.status_separator.setHidden(title.is_none());
+        if let Some(title) = title {
+            menu.status.setTitle(&NSString::from_str(&title));
+        }
         menu.start.setEnabled(state.target.is_some() && !running);
         menu.pause.setEnabled(running);
         menu.stop.setEnabled(state.session.is_some());
