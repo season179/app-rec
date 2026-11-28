@@ -5,6 +5,11 @@ use libwebp_sys::{
 };
 use std::{mem::MaybeUninit, ptr::NonNull, slice};
 
+pub fn valid_dimensions(width: usize, height: usize) -> bool {
+    let limits = 1..=WEBP_MAX_DIMENSION as usize;
+    limits.contains(&width) && limits.contains(&height)
+}
+
 pub struct Picture(WebPPicture);
 
 impl Picture {
@@ -15,8 +20,7 @@ impl Picture {
         stride: usize,
         byte_count: usize,
     ) -> Result<Self, String> {
-        let limits = 1..=WEBP_MAX_DIMENSION as usize;
-        if !limits.contains(&width) || !limits.contains(&height) {
+        if !valid_dimensions(width, height) {
             return Err("Window dimensions exceed the WebP limits".into());
         }
         if stride < width * 4

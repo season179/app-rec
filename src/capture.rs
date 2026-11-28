@@ -1,4 +1,4 @@
-use crate::encode::{Encoded, Picture};
+use crate::encode::{Encoded, Picture, valid_dimensions};
 use block2::RcBlock;
 use chrono::Local;
 use objc2::{
@@ -10,7 +10,7 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetDisplaysWithRect,
-    CGRectIntersection, CGRectMakeWithDictionaryRepresentation,
+    CGRectIntersection, CGRectIsEmpty, CGRectMakeWithDictionaryRepresentation,
     CGWindowListCreateDescriptionFromArray, kCGColorSpaceSRGB, kCGWindowBounds, kCGWindowNumber,
     kCGWindowOwnerPID,
 };
@@ -29,6 +29,7 @@ use objc2_screen_capture_kit::{
 use std::{
     ptr::{self, NonNull},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -46,6 +47,31 @@ pub struct Target {
 struct Geometry {
     size: CGSize,
     scale: f64,
+}
+
+impl Geometry {
+    fn for_window_frame(rect: CGRect) -> Option<Self> {
+        Some(Self {
+            size: rect.size,
+            scale: display_scale(rect)?,
+        })
+    }
+
+    fn for_filter(filter: &SCContentFilter) -> Option<Self> {
+        let rect = unsafe { filter.contentRect() };
+        let scale = f64::from(unsafe { filter.pointPixelScale() });
+        (!CGRectIsEmpty(rect) && scale.is_finite() && scale > 0.0).then_some(Self {
+            size: rect.size,
+            scale,
+        })
+    }
+
+    fn pixel_size(self) -> (usize, usize) {
+        (
+            (self.size.width * self.scale).round() as usize,
+            (self.size.height * self.scale).round() as usize,
+        )
+    }
 }
 
 fn window_ids(id: u32) -> Option<CFRetained<CFArray>> {
@@ -71,10 +97,7 @@ fn window_geometry(target: &Target, ids: &CFArray) -> Option<Geometry> {
     if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut rect) } {
         return None;
     }
-    Some(Geometry {
-        size: rect.size,
-        scale: display_scale(rect)?,
-    })
+    Geometry::for_window_frame(rect)
 }
 
 fn display_scale(rect: CGRect) -> Option<f64> {
@@ -108,18 +131,14 @@ struct Setup {
     filter: Retained<SCContentFilter>,
     config: Retained<SCStreamConfiguration>,
     _content: Retained<SCShareableContent>,
-    geometry: Option<Geometry>,
+    window_geometry: Option<Geometry>,
+    filter_geometry: Geometry,
 }
 
 unsafe impl Send for Setup {}
 
 impl Setup {
-    fn build(
-        content: &SCShareableContent,
-        id: u32,
-        pid: i32,
-        geometry: Option<Geometry>,
-    ) -> Reply<Self> {
+    fn build(content: &SCShareableContent, id: u32, pid: i32) -> Reply<Self> {
         let window = unsafe { content.windows() }
             .iter()
             .find(|w| unsafe {
@@ -131,12 +150,14 @@ impl Setup {
         let filter = unsafe {
             SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
         };
-        let size = unsafe { filter.contentRect() }.size;
-        let scale = f64::from(unsafe { filter.pointPixelScale() });
-        let width = (size.width * scale).round() as usize;
-        let height = (size.height * scale).round() as usize;
+        let filter_geometry =
+            Geometry::for_filter(&filter).ok_or("The selected window has an empty capture size")?;
+        let (width, height) = filter_geometry.pixel_size();
         if width == 0 || height == 0 {
             return Err("The selected window has an empty capture size".into());
+        }
+        if !valid_dimensions(width, height) {
+            return Err("Window dimensions exceed the WebP limits".into());
         }
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
@@ -155,17 +176,22 @@ impl Setup {
             filter,
             config,
             _content: content.retain(),
-            geometry,
+            window_geometry: Geometry::for_window_frame(unsafe { window.frame() }),
+            filter_geometry,
         })
     }
 
-    fn prepare(target: &Target, geometry: Option<Geometry>, send: Sender<Event>) {
+    fn matches_window(&self, geometry: Option<Geometry>) -> bool {
+        geometry.is_some() && self.window_geometry == geometry
+    }
+
+    fn prepare(target: &Target, send: Sender<Event>) {
         let (id, pid) = (target.window, target.pid);
         let ready = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
                 let result = unsafe { content.as_ref() }
                     .ok_or_else(|| capture_error(error))
-                    .and_then(|content| Self::build(content, id, pid, geometry));
+                    .and_then(|content| Self::build(content, id, pid));
                 let _ = send.send(Event::Prepared(result));
             },
         );
@@ -174,7 +200,10 @@ impl Setup {
         }
     }
 
-    fn capture(&self, send: Sender<Event>) {
+    fn capture(&self, send: Sender<Event>) -> Reply<()> {
+        if Some(self.filter_geometry) != Geometry::for_filter(&self.filter) {
+            return Err("The capture filter size or scale changed".into());
+        }
         let ready = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
             let result = NonNull::new(sample)
                 .map(|sample| Sample(unsafe { CFRetained::retain(sample) }))
@@ -188,6 +217,7 @@ impl Setup {
                 Some(&ready),
             );
         }
+        Ok(())
     }
 }
 
@@ -241,19 +271,54 @@ enum Event {
     Stop,
 }
 
-pub struct Running(Sender<Event>);
+#[derive(Default)]
+pub struct Worker {
+    stop: Option<Sender<Event>>,
+    thread: Option<JoinHandle<()>>,
+}
 
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.send(Event::Stop);
+impl Worker {
+    pub fn is_running(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    pub fn start(&mut self, target: Target, save: impl Fn(String, &[u8]) + Send + 'static) {
+        if self.is_running() {
+            return;
+        }
+        let previous = self.thread.take();
+        let (send, events) = mpsc::channel();
+        self.stop = Some(send.clone());
+        self.thread = Some(thread::spawn(move || {
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+            if matches!(events.try_recv(), Err(TryRecvError::Empty)) {
+                run(target, send, events, save);
+            }
+        }));
+    }
+
+    pub fn pause(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(Event::Stop);
+        }
     }
 }
 
-pub fn start(target: Target, save: impl Fn(String, &[u8]) + Send + 'static) -> Running {
-    let (send, events) = mpsc::channel();
-    let running = Running(send.clone());
-    std::thread::spawn(move || run(target, send, events, save));
-    running
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.pause();
+    }
+}
+
+fn pending_reply(events: &Receiver<Event>) -> Option<Event> {
+    let reply = events.recv().ok()?;
+    if matches!(reply, Event::Stop) {
+        let _ = events.recv();
+        return None;
+    }
+    matches!(events.try_recv(), Err(TryRecvError::Empty)).then_some(reply)
 }
 
 fn run(target: Target, send: Sender<Event>, events: Receiver<Event>, save: impl Fn(String, &[u8])) {
@@ -265,14 +330,13 @@ fn run(target: Target, send: Sender<Event>, events: Receiver<Event>, save: impl 
         let name = Local::now().format("%H-%M-%S%.3f.webp").to_string();
         let shot = autoreleasepool(|_| {
             let geometry = ids.as_deref().and_then(|ids| window_geometry(&target, ids));
-            if geometry.is_none()
-                || cache
-                    .as_ref()
-                    .is_none_or(|setup| setup.geometry != geometry)
+            if cache
+                .as_ref()
+                .is_none_or(|setup| !setup.matches_window(geometry))
             {
                 cache = None;
-                Setup::prepare(&target, geometry, send.clone());
-                match events.recv().ok()? {
+                Setup::prepare(&target, send.clone());
+                match pending_reply(&events)? {
                     Event::Prepared(Ok(setup)) => cache = Some(setup),
                     Event::Prepared(Err(error)) => return Some(Err(error)),
                     _ => return None,
@@ -281,8 +345,10 @@ fn run(target: Target, send: Sender<Event>, events: Receiver<Event>, save: impl 
             if !matches!(events.try_recv(), Err(TryRecvError::Empty)) {
                 return None;
             }
-            cache.as_ref()?.capture(send.clone());
-            match events.recv().ok()? {
+            if let Err(error) = cache.as_ref()?.capture(send.clone()) {
+                return Some(Err(error));
+            }
+            match pending_reply(&events)? {
                 Event::Captured(sample) => Some(sample.and_then(Sample::encode)),
                 _ => None,
             }

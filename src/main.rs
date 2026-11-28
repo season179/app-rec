@@ -29,7 +29,6 @@ struct Progress {
 struct Session {
     folder: PathBuf,
     progress: Arc<Mutex<Progress>>,
-    running: Option<capture::Running>,
 }
 
 impl Session {
@@ -55,18 +54,14 @@ impl Session {
         Ok(Self {
             folder,
             progress: Arc::default(),
-            running: None,
         })
     }
 
-    fn start(&mut self, target: Target) {
-        if self.running.is_some() {
-            return;
-        }
+    fn start(&self, worker: &mut capture::Worker, target: Target) {
         let progress = self.progress.clone();
         let generation = progress.lock().unwrap().generation;
         let folder = self.folder.clone();
-        self.running = Some(capture::start(target, move |name, bytes| {
+        worker.start(target, move |name, bytes| {
             let path = folder.join(name);
             let mut current = progress.lock().unwrap();
             if current.generation != generation {
@@ -79,18 +74,7 @@ impl Session {
             current.shots += 1;
             drop(current);
             DispatchQueue::main().exec_async(|| with_app(Controller::refresh));
-        }));
-    }
-
-    fn pause(&mut self) {
-        self.progress.lock().unwrap().generation += 1;
-        self.running.take();
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.pause();
+        });
     }
 }
 
@@ -98,6 +82,21 @@ impl Drop for Session {
 struct State {
     target: Option<Target>,
     session: Option<Session>,
+    worker: capture::Worker,
+}
+
+impl State {
+    fn pause(&mut self) {
+        if let Some(session) = &self.session {
+            session.progress.lock().unwrap().generation += 1;
+        }
+        self.worker.pause();
+    }
+
+    fn stop(&mut self) {
+        self.pause();
+        self.session = None;
+    }
 }
 
 struct Menu {
@@ -145,28 +144,27 @@ define_class!(
                     }
                 }
             }
-            state.session.as_mut().unwrap().start(target);
+            let State { session, worker, .. } = &mut *state;
+            session.as_ref().unwrap().start(worker, target);
             drop(state);
             self.refresh();
         }
 
         #[unsafe(method(pause:))]
         fn pause(&self, _: &AnyObject) {
-            if let Some(session) = self.ivars().state.borrow_mut().session.as_mut() {
-                session.pause();
-            }
+            self.ivars().state.borrow_mut().pause();
             self.refresh();
         }
 
         #[unsafe(method(stop:))]
         fn stop(&self, _: &AnyObject) {
-            self.ivars().state.borrow_mut().session = None;
+            self.ivars().state.borrow_mut().stop();
             self.refresh();
         }
 
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
-            self.ivars().state.borrow_mut().session = None;
+            self.ivars().state.borrow_mut().stop();
             NSApplication::sharedApplication(self.mtm()).terminate(None);
         }
     }
@@ -246,7 +244,7 @@ impl Controller {
             return;
         };
         let mut state = self.ivars().state.borrow_mut();
-        state.session = None;
+        state.stop();
         state.target = Some(Target {
             window,
             pid,
@@ -259,7 +257,7 @@ impl Controller {
     fn refresh(&self) {
         let state = self.ivars().state.borrow();
         let menu = self.ivars().menu.get().unwrap();
-        let running = state.session.as_ref().is_some_and(|s| s.running.is_some());
+        let running = state.worker.is_running();
         let title = match (&state.target, &state.session) {
             (Some(t), Some(s)) => Some(format!(
                 "{} {} · {} shots",
