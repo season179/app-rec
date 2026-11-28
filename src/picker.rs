@@ -94,8 +94,8 @@ fn visible_windows(top: f64) -> Vec<Window> {
 fn hit(windows: &[Window], point: NSPoint) -> Option<Window> {
     windows
         .iter()
-        .find(|w| CGRectContainsPoint(w.frame, point))
         .filter(|w| (0..=NSFloatingWindowLevel).contains(&(w.layer as isize)))
+        .find(|w| CGRectContainsPoint(w.frame, point))
         .copied()
 }
 
