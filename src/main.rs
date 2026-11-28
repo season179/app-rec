@@ -12,7 +12,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::*;
-use objc2_foundation::{MainThreadMarker, NSObject, NSString, ns_string};
+use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSString, ns_string};
 use std::{
     cell::{OnceCell, RefCell},
     fs, io,
@@ -101,6 +101,7 @@ impl State {
 
 struct Menu {
     _item: Retained<NSStatusItem>,
+    popup: Retained<NSMenu>,
     status: Retained<NSMenuItem>,
     status_separator: Retained<NSMenuItem>,
     start: Retained<NSMenuItem>,
@@ -126,6 +127,22 @@ define_class!(
     struct Controller;
 
     impl Controller {
+        #[unsafe(method(openMenu:))]
+        fn open_menu(&self, button: &NSStatusBarButton) {
+            let Some(window) = button.window() else { return };
+            let Some(screen) = window.screen() else { return };
+            let icon = window.convertRectToScreen(button.convertRect_toView(button.bounds(), None));
+            let visible = screen.visibleFrame();
+            let bar_bottom = icon.origin.y.min(visible.origin.y + visible.size.height);
+            let popup_top_inset = 5.0;
+            let notch_clearance = if screen.safeAreaInsets().top > 0.0 { 1.0 } else { 0.0 };
+            let anchor = NSPoint::new(icon.origin.x, bar_bottom - popup_top_inset - notch_clearance);
+            let menu = &self.ivars().menu.get().unwrap().popup;
+            button.highlight(true);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, anchor, None);
+            button.highlight(false);
+        }
+
         #[unsafe(method(pick:))]
         fn pick(&self, _: &AnyObject) {
             DispatchQueue::main().exec_async(|| with_app(Controller::pick_window));
@@ -212,11 +229,11 @@ impl Controller {
         let stop = add("Stop", Some(sel!(stop:)));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add("Quit", Some(sel!(quit:)));
-        item.setMenu(Some(&menu));
         self.ivars()
             .menu
             .set(Menu {
                 _item: item,
+                popup: menu,
                 status,
                 status_separator,
                 start,
@@ -225,6 +242,10 @@ impl Controller {
             })
             .ok()
             .unwrap();
+        unsafe {
+            button.setTarget(Some(self));
+            button.setAction(Some(sel!(openMenu:)));
+        }
         self.refresh();
     }
 
