@@ -1,32 +1,12 @@
-use crate::encode::{Encoded, Picture, valid_dimensions};
-use block2::RcBlock;
+mod geometry;
+mod pixels;
+mod screenshot;
+
 use chrono::Local;
-use objc2::{
-    AnyThread, Message, available,
-    rc::{Retained, autoreleasepool},
-};
-use objc2_core_foundation::{
-    CFArray, CFDictionary, CFGetTypeID, CFNumber, CFRetained, CFString, CFType, CGRect, CGSize,
-};
-use objc2_core_graphics::{
-    CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetDisplaysWithRect, CGRectIsEmpty,
-    CGRectMakeWithDictionaryRepresentation, CGWindowListCreateDescriptionFromArray,
-    kCGColorSpaceSRGB, kCGWindowBounds, kCGWindowNumber, kCGWindowOwnerPID,
-};
-use objc2_core_media::CMSampleBuffer;
-use objc2_core_video::{
-    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetDataSize,
-    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetTypeID,
-    CVPixelBufferGetWidth, CVPixelBufferIsPlanar, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
-    kCVReturnSuccess,
-};
-use objc2_foundation::NSError;
-use objc2_screen_capture_kit::{
-    SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
-};
+use geometry::{window_geometry, window_ids};
+use objc2::rc::autoreleasepool;
+use screenshot::Setup;
 use std::{
-    ptr::{self, NonNull},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -41,251 +21,6 @@ pub struct Target {
     pub window: u32,
     pub pid: i32,
     pub name: String,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct Geometry {
-    size: CGSize,
-    scale: f32,
-}
-
-impl Geometry {
-    fn for_filter(filter: &SCContentFilter) -> Option<Self> {
-        let rect = unsafe { filter.contentRect() };
-        let scale = unsafe { filter.pointPixelScale() };
-        (!CGRectIsEmpty(rect) && scale.is_finite() && scale > 0.0).then_some(Self {
-            size: rect.size,
-            scale,
-        })
-    }
-
-    fn output_size(self) -> (usize, usize) {
-        (
-            self.size.width.ceil() as usize,
-            self.size.height.ceil() as usize,
-        )
-    }
-}
-
-#[derive(PartialEq)]
-struct WindowGeometry {
-    geometry: Geometry,
-    spans_displays: bool,
-}
-
-fn window_ids(id: u32) -> Option<CFRetained<CFArray>> {
-    let mut value = ptr::without_provenance(id as usize);
-    unsafe { CFArray::new(None, &mut value, 1, ptr::null()) }
-}
-
-fn window_geometry(target: &Target, ids: &CFArray) -> Option<WindowGeometry> {
-    let info = unsafe { CGWindowListCreateDescriptionFromArray(Some(ids))? };
-    let entries = unsafe { info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
-    let entry = entries.get(0)?;
-    let number = |key: &CFString| entry.get(key)?.downcast::<CFNumber>().ok();
-    if number(unsafe { kCGWindowNumber })?.as_i64()? != i64::from(target.window)
-        || number(unsafe { kCGWindowOwnerPID })?.as_i32()? != target.pid
-    {
-        return None;
-    }
-    let bounds = entry
-        .get(unsafe { kCGWindowBounds })?
-        .downcast::<CFDictionary>()
-        .ok()?;
-    let mut rect = CGRect::ZERO;
-    if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut rect) } {
-        return None;
-    }
-    let (display, spans_displays) = intersecting_displays(rect)?;
-    Some(WindowGeometry {
-        geometry: Geometry {
-            size: rect.size,
-            scale: display_scale(display)?,
-        },
-        spans_displays,
-    })
-}
-
-fn intersecting_displays(rect: CGRect) -> Option<(u32, bool)> {
-    let mut displays = [0; 2];
-    let mut count = 0;
-    if unsafe {
-        CGGetDisplaysWithRect(
-            rect,
-            displays.len() as u32,
-            displays.as_mut_ptr(),
-            &mut count,
-        )
-    } != CGError::Success
-    {
-        return None;
-    }
-    (count > 0).then_some((displays[0], count > 1))
-}
-
-fn display_scale(display: u32) -> Option<f32> {
-    let mode = CGDisplayCopyDisplayMode(display)?;
-    let width = CGDisplayMode::width(Some(&mode));
-    let pixels = CGDisplayMode::pixel_width(Some(&mode));
-    (width > 0 && pixels > 0).then(|| (pixels as f64 / width as f64) as f32)
-}
-
-struct Setup {
-    filter: Retained<SCContentFilter>,
-    config: Retained<SCStreamConfiguration>,
-    _content: Retained<SCShareableContent>,
-    window_geometry: Option<WindowGeometry>,
-    filter_geometry: Geometry,
-    output_size: (usize, usize),
-}
-
-unsafe impl Send for Setup {}
-
-impl Setup {
-    fn build(content: &SCShareableContent, id: u32, pid: i32) -> Reply<Self> {
-        let window = unsafe { content.windows() }
-            .iter()
-            .find(|w| unsafe {
-                w.windowID() == id
-                    && w.owningApplication()
-                        .is_some_and(|app| app.processID() == pid)
-            })
-            .ok_or("The selected window is unavailable")?;
-        let filter = unsafe {
-            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
-        };
-        let filter_geometry =
-            Geometry::for_filter(&filter).ok_or("The selected window has an empty capture size")?;
-        let (width, height) = filter_geometry.output_size();
-        if width == 0 || height == 0 {
-            return Err("The selected window has an empty capture size".into());
-        }
-        if !valid_dimensions(width, height) {
-            return Err("Window dimensions exceed the WebP limits".into());
-        }
-        let config = unsafe { SCStreamConfiguration::new() };
-        unsafe {
-            config.setWidth(width);
-            config.setHeight(height);
-            config.setPixelFormat(kCVPixelFormatType_32BGRA);
-            config.setShouldBeOpaque(true);
-            config.setColorSpaceName(kCGColorSpaceSRGB);
-            config.setShowsCursor(false);
-            config.setIgnoreShadowsSingleWindow(true);
-            if available!(macos = 14.2) {
-                config.setIncludeChildWindows(false);
-            }
-        }
-        let frame = unsafe { window.frame() };
-        let window_geometry =
-            intersecting_displays(frame).map(|(_, spans_displays)| WindowGeometry {
-                geometry: Geometry {
-                    size: frame.size,
-                    scale: filter_geometry.scale,
-                },
-                spans_displays,
-            });
-        Ok(Self {
-            filter,
-            config,
-            _content: content.retain(),
-            window_geometry,
-            filter_geometry,
-            output_size: (width, height),
-        })
-    }
-
-    fn matches_window(&self, geometry: Option<WindowGeometry>) -> bool {
-        geometry.is_some() && self.window_geometry == geometry
-    }
-
-    fn prepare(target: &Target, reply: Completion<Self>) {
-        let (id, pid) = (target.window, target.pid);
-        let ready = RcBlock::new(
-            move |content: *mut SCShareableContent, error: *mut NSError| {
-                reply.send(|| {
-                    unsafe { content.as_ref() }
-                        .ok_or_else(|| capture_error(error))
-                        .and_then(|content| Self::build(content, id, pid))
-                });
-            },
-        );
-        unsafe {
-            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(true, false, &ready);
-        }
-    }
-
-    fn capture(&self, reply: Completion<Sample>) -> Reply<()> {
-        if Some(self.filter_geometry) != Geometry::for_filter(&self.filter) {
-            return Err("The capture filter size or scale changed".into());
-        }
-        let ready = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
-            reply.send(|| {
-                NonNull::new(sample)
-                    .map(|sample| Sample(unsafe { CFRetained::retain(sample) }))
-                    .ok_or_else(|| capture_error(error))
-            });
-        });
-        unsafe {
-            SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
-                &self.filter,
-                &self.config,
-                Some(&ready),
-            );
-        }
-        Ok(())
-    }
-}
-
-fn capture_error(error: *mut NSError) -> String {
-    unsafe { error.as_ref() }
-        .map(|e| e.localizedDescription().to_string())
-        .unwrap_or_else(|| "ScreenCaptureKit returned no content".into())
-}
-
-struct Sample(CFRetained<CMSampleBuffer>);
-
-unsafe impl Send for Sample {}
-
-impl Sample {
-    fn encode(self, output_size: (usize, usize)) -> Reply<Encoded> {
-        let buffer = unsafe { self.0.image_buffer() }.ok_or("No capture pixel buffer")?;
-        if CFGetTypeID(Some(&buffer)) != CVPixelBufferGetTypeID()
-            || CVPixelBufferGetPixelFormatType(&buffer) != kCVPixelFormatType_32BGRA
-            || CVPixelBufferIsPlanar(&buffer)
-        {
-            return Err("The capture pixel buffer is not packed BGRA".into());
-        }
-        let (width, height) = (
-            CVPixelBufferGetWidth(&buffer),
-            CVPixelBufferGetHeight(&buffer),
-        );
-        if (width, height) != output_size {
-            return Err("The capture pixel buffer does not match the configured size".into());
-        }
-        let flags = CVPixelBufferLockFlags::ReadOnly;
-        if unsafe { CVPixelBufferLockBaseAddress(&buffer, flags) } != kCVReturnSuccess {
-            return Err("Cannot lock the capture pixel buffer".into());
-        }
-        let picture = NonNull::new(CVPixelBufferGetBaseAddress(&buffer).cast())
-            .ok_or_else(|| "No capture pixel data".into())
-            .and_then(|base| unsafe {
-                Picture::import_bgrx(
-                    base,
-                    width,
-                    height,
-                    CVPixelBufferGetBytesPerRow(&buffer),
-                    CVPixelBufferGetDataSize(&buffer),
-                )
-            });
-        let status = unsafe { CVPixelBufferUnlockBaseAddress(&buffer, flags) };
-        drop(buffer);
-        drop(self);
-        if status != kCVReturnSuccess {
-            return Err("Cannot unlock the capture pixel buffer".into());
-        }
-        picture?.encode()
-    }
 }
 
 struct Completion<T> {
@@ -346,7 +81,7 @@ impl Drop for Worker {
     }
 }
 
-fn pending_reply<T>(
+fn request_and_wait<T>(
     cancelled: &Receiver<()>,
     timeout_error: &str,
     submit: impl FnOnce(Completion<T>) -> Reply<()>,
@@ -382,7 +117,7 @@ fn run(target: Target, cancelled: Receiver<()>, save: impl Fn(String, &[u8])) {
                 .is_none_or(|setup| !setup.matches_window(geometry))
             {
                 cache = None;
-                let prepared = pending_reply(
+                let prepared = request_and_wait(
                     &cancelled,
                     "ScreenCaptureKit window listing timed out",
                     |reply| {
@@ -396,7 +131,7 @@ fn run(target: Target, cancelled: Receiver<()>, save: impl Fn(String, &[u8])) {
                 }
             }
             let setup = cache.as_ref()?;
-            let sample = pending_reply(
+            let sample = request_and_wait(
                 &cancelled,
                 "ScreenCaptureKit screenshot timed out",
                 |reply| setup.capture(reply),
