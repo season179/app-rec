@@ -18,18 +18,7 @@ impl Picture {
         width: usize,
         height: usize,
         stride: usize,
-        byte_count: usize,
     ) -> Result<Self, String> {
-        if !valid_dimensions(width, height) {
-            return Err("Window dimensions exceed the WebP limits".into());
-        }
-        if stride < width * 4
-            || stride
-                .checked_mul(height)
-                .is_none_or(|size| size > byte_count || size > i32::MAX as usize)
-        {
-            return Err("Invalid BGRA stride or data size".into());
-        }
         let mut raw = MaybeUninit::zeroed();
         if unsafe { WebPPictureInitInternal(raw.as_mut_ptr(), WEBP_ENCODER_ABI_VERSION as _) } == 0
         {

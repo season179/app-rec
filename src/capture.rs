@@ -51,7 +51,7 @@ impl Worker {
         self.stop.is_some()
     }
 
-    pub fn start(&mut self, target: Target, save: impl Fn(String, &[u8]) + Send + 'static) {
+    pub fn start(&mut self, target: Target, save: impl Fn(String, &[u8]) -> bool + Send + 'static) {
         if self.is_running() {
             return;
         }
@@ -103,9 +103,10 @@ fn request_and_wait<T>(
     matches!(cancelled.try_recv(), Err(TryRecvError::Empty)).then_some(result)
 }
 
-fn run(target: Target, cancelled: Receiver<()>, save: impl Fn(String, &[u8])) {
+fn run(target: Target, cancelled: Receiver<()>, save: impl Fn(String, &[u8]) -> bool) {
     let mut tick = Instant::now();
     let mut last_error = None;
+    let mut last_hash = None;
     let mut cache: Option<Setup> = None;
     let ids = window_ids(target.window);
     while matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
@@ -136,15 +137,18 @@ fn run(target: Target, cancelled: Receiver<()>, save: impl Fn(String, &[u8])) {
                 "ScreenCaptureKit screenshot timed out",
                 |reply| setup.capture(reply),
             )?;
-            Some(sample.and_then(|sample| sample.encode(setup.output_size)))
+            Some(sample.and_then(|sample| sample.encode_if_changed(setup.output_size, last_hash)))
         });
         match shot {
-            Some(Ok(bytes)) => {
+            Some(Ok(encoded)) => {
                 last_error = None;
-                save(name, bytes.bytes());
+                if let Some((hash, bytes)) = encoded {
+                    last_hash = save(name, bytes.bytes()).then_some(hash);
+                }
             }
             Some(Err(message)) => {
                 cache = None;
+                last_hash = None;
                 if last_error.as_ref() != Some(&message) {
                     eprintln!("{message}");
                     last_error = Some(message);

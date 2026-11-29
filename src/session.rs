@@ -55,15 +55,16 @@ impl Session {
             let path = folder.join(name);
             let mut current = progress.lock().unwrap();
             if current.generation != generation {
-                return;
+                return false;
             }
             if let Err(error) = fs::write(&path, bytes) {
                 eprintln!("Cannot save {}: {error}", path.display());
-                return;
+                return false;
             }
             current.shots += 1;
             drop(current);
             DispatchQueue::main().exec_async(|| with_app(Controller::refresh));
+            true
         });
     }
 }

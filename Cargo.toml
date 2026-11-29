@@ -17,6 +17,7 @@ objc2-core-media = { version = "0.3", default-features = false, features = ["CMS
 objc2-core-video = { version = "0.3", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSDictionary", "NSEnumerator", "NSGeometry", "NSObject", "NSRunLoop", "NSString", "NSURL", "NSValue"] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "libc", "objc2-core-graphics", "objc2-core-foundation", "objc2-core-media"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [profile.release]
 codegen-units = 1
