@@ -11,7 +11,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::*;
-use objc2_foundation::{NSObject, NSPoint, NSString, ns_string};
+use objc2_foundation::{NSObject, NSPoint, NSPointInRect, NSRect, NSString, ns_string};
 use std::cell::{OnceCell, RefCell};
 
 struct Menu {
@@ -34,6 +34,32 @@ thread_local! {
     pub(super) static APP: OnceCell<Retained<Controller>> = const { OnceCell::new() };
 }
 
+const MENU_TOP_INSET: f64 = 5.0;
+
+fn popup_anchor(
+    icon: NSRect,
+    press: Option<(NSPoint, NSPoint)>,
+    screen: NSRect,
+    visible: NSRect,
+    safe_top: f64,
+) -> NSPoint {
+    let origin = match press {
+        Some((shown, hosted)) => NSPoint::new(
+            icon.origin.x + (shown.x - hosted.x),
+            icon.origin.y + (shown.y - hosted.y),
+        ),
+        None => icon.origin,
+    };
+    let screen_top = screen.max().y;
+    let reserved_top = visible.max().y.min(screen_top - safe_top);
+    let bar_bottom = if reserved_top < screen_top {
+        reserved_top
+    } else {
+        origin.y
+    };
+    NSPoint::new(origin.x, bar_bottom - MENU_TOP_INSET)
+}
+
 define_class!(
     #[unsafe(super = NSObject)]
     #[name = "AppSnapperController"]
@@ -45,13 +71,14 @@ define_class!(
         #[unsafe(method(openMenu:))]
         fn open_menu(&self, button: &NSStatusBarButton) {
             let Some(window) = button.window() else { return };
-            let Some(screen) = window.screen() else { return };
             let icon = window.convertRectToScreen(button.convertRect_toView(button.bounds(), None));
-            let visible = screen.visibleFrame();
-            let bar_bottom = icon.origin.y.min(visible.origin.y + visible.size.height);
-            let popup_top_inset = 5.0;
-            let notch_clearance = if screen.safeAreaInsets().top > 0.0 { 1.0 } else { 0.0 };
-            let anchor = NSPoint::new(icon.origin.x, bar_bottom - popup_top_inset - notch_clearance);
+            let press = NSApplication::sharedApplication(self.mtm()).currentEvent()
+                .filter(|event| event.r#type() == NSEventType::LeftMouseDown)
+                .map(|event| (NSEvent::mouseLocation(), window.convertPointToScreen(event.locationInWindow())));
+            let location = press.map_or(icon.origin, |(shown, _)| shown);
+            let screens = NSScreen::screens(self.mtm());
+            let Some(screen) = screens.iter().find(|s| NSPointInRect(location, s.frame())).or_else(|| window.screen()) else { return };
+            let anchor = popup_anchor(icon, press, screen.frame(), screen.visibleFrame(), screen.safeAreaInsets().top);
             let menu = &self.ivars().menu.get().unwrap().popup;
             button.highlight(true);
             menu.popUpMenuPositioningItem_atLocation_inView(None, anchor, None);
@@ -213,5 +240,72 @@ impl Controller {
         menu.start.setEnabled(state.target.is_some() && !running);
         menu.pause.setEnabled(running);
         menu.stop.setEnabled(state.session.is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::NSSize;
+    use proptest::prelude::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> NSRect {
+        NSRect::new(
+            NSPoint::new(x.into(), y.into()),
+            NSSize::new(w.into(), h.into()),
+        )
+    }
+
+    fn contains(frame: NSRect, point: NSPoint) -> bool {
+        point.x >= frame.min().x
+            && point.x < frame.max().x
+            && point.y >= frame.min().y
+            && point.y < frame.max().y
+    }
+
+    proptest! {
+        #[test]
+        fn popup_anchor_stays_under_the_icon_on_its_own_display(
+            primary in (1024..2400, 700..1600),
+            external in (1024_i32..5000, 700_i32..2600),
+            offset in -500..500,
+            notch in any::<bool>(),
+            bar_height in 24_i32..41,
+            visible_bar in any::<bool>(),
+            icon_left in any::<u16>(),
+            icon_bottom_padding in 0..12,
+            relayout_dx in prop_oneof![-240..0, 1..241],
+            relayout_dy in -40..41,
+            hit_x in 0..22,
+            hit_y in 0..12,
+        ) {
+            let (pw, ph) = primary;
+            let (ew, eh) = external;
+            let built_in = rect(0, 0, pw, ph);
+            let safe_top = if notch { bar_height + 12 } else { 0 };
+            for (ex, ey) in [(offset, ph), (offset, -eh), (-ew, offset), (pw, offset)] {
+                let other = rect(ex, ey, ew, eh);
+                for (x, y, w, h, safe, own, neighbor) in [
+                    (0, 0, pw, ph, safe_top, built_in, other),
+                    (ex, ey, ew, eh, 0, other, built_in),
+                ] {
+                    let bar = bar_height.max(safe);
+                    let visible = rect(x, y + 30, w, h - 30 - if visible_bar { bar } else { 0 });
+                    let bottom = y + h - bar;
+                    let padding = if visible_bar || safe != 0 { icon_bottom_padding } else { 0 };
+                    let icon = rect(x + i32::from(icon_left) % (w - 22 + 1), bottom + padding, 22, 12);
+                    let press = NSPoint::new(icon.min().x + f64::from(hit_x), icon.min().y + f64::from(hit_y));
+                    let mut hosted_icon = icon;
+                    hosted_icon.origin.x += f64::from(relayout_dx);
+                    hosted_icon.origin.y += f64::from(relayout_dy);
+                    let hosted_press = NSPoint::new(hosted_icon.min().x + f64::from(hit_x), hosted_icon.min().y + f64::from(hit_y));
+                    let anchor = popup_anchor(hosted_icon, Some((press, hosted_press)), own, visible, safe.into());
+                    prop_assert_eq!(anchor.x, icon.min().x);
+                    prop_assert!((anchor.y - (f64::from(bottom) - MENU_TOP_INSET)).abs() <= 1.0);
+                    prop_assert!(contains(own, anchor));
+                    prop_assert!(!contains(neighbor, anchor));
+                }
+            }
+        }
     }
 }
