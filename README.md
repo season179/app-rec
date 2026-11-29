@@ -1,6 +1,6 @@
 # App Snapper
 
-A Rust menu bar app for macOS 14 or later. Pick one window with the cursor and save it every 800 ms. App Snapper uses ScreenCaptureKit's single-window filter, not a crop of the desktop. Other windows may cover the selected window.
+A Rust menu bar app for macOS 14 or later. Pick one window with the cursor. App Snapper checks it every 800 ms and saves a shot only when its pixels differ from the last saved shot. App Snapper uses ScreenCaptureKit's single-window filter, not a crop of the desktop. Other windows may cover the selected window.
 
 ## Build and run
 
